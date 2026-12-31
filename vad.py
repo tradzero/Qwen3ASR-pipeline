@@ -1,6 +1,7 @@
 import logging
 import threading
 from bisect import bisect_right
+from collections.abc import Iterable, Iterator
 from functools import partial
 from typing import Any, NamedTuple
 
@@ -187,6 +188,19 @@ def _refine_split_by_energy(
     return int(best_point)
 
 
+def _next_split(wav, total_samples, current, target_samples, max_samples, silences):
+    min_segment = max(1, min(target_samples // 2, 10 * WAV_SAMPLE_RATE))
+    min_tail = min(min_segment, 2 * WAV_SAMPLE_RATE)
+    target = current + target_samples
+    # 留出尾段，避免把最后几个采样点单独送给 ASR。
+    upper = min(current + max_samples, total_samples - min_tail)
+    lower = min(current + min_segment, upper)
+    split = _choose_silence_split(target, lower, upper, silences, wav)
+    if split is None:
+        split = _refine_split_by_energy(wav, min(target, upper), lower, upper)
+    return split
+
+
 def _split_points_from_speech(
     total_samples: int,
     speech_ranges: list[tuple[int, int]],
@@ -200,21 +214,11 @@ def _split_points_from_speech(
     max_samples = max(1, max_samples)
     target_samples = max(1, min(segment_samples, max_samples))
     silences = _silence_ranges_from_speech(speech_ranges, total_samples) if speech_ranges else []
-    min_segment = max(1, min(target_samples // 2, 10 * WAV_SAMPLE_RATE))
-    min_tail = min(min_segment, 2 * WAV_SAMPLE_RATE)
     split_points = [0]
     current = 0
     while current + target_samples < total_samples:
-        target = current + target_samples
-        # 留出尾段，避免把最后几个采样点单独送给 ASR。
-        upper = min(current + max_samples, total_samples - min_tail)
-        lower = min(current + min_segment, upper)
-        split = _choose_silence_split(target, lower, upper, silences, wav)
-        if split is None:
-            split = _refine_split_by_energy(wav, min(target, upper), lower, upper)
-        split_points.append(split)
-        current = split
-
+        current = _next_split(wav, total_samples, current, target_samples, max_samples, silences)
+        split_points.append(current)
     split_points.append(total_samples)
     return split_points
 
@@ -231,31 +235,34 @@ def _segments_from_split_points(
     return segments
 
 
+def _ranges_with_thresholds(timestamps, length: int) -> list[tuple[int, int]]:
+    primary = timestamps(**_PRIMARY_VAD_PARAMS)
+    ranges = _normalize_speech_ranges(primary, length)
+    if _speech_coverage(ranges, length) >= 0.15:
+        return ranges
+    return _normalize_speech_ranges(primary + timestamps(**_LOOSE_VAD_PARAMS), length)
+
+
+def _ranges_from_probs(probs: np.ndarray, length: int) -> list[tuple[int, int]]:
+    from silero_vad import get_speech_timestamps_from_probs
+
+    timestamps = partial(
+        get_speech_timestamps_from_probs, probs,
+        audio_length_samples=length, sampling_rate=WAV_SAMPLE_RATE,
+    )
+    return _ranges_with_thresholds(timestamps, length)
+
+
 def _detect_speech_ranges(wav: np.ndarray, engine: _VadEngine) -> list[tuple[int, int]]:
     if engine.sequence:
         try:
-            from silero_vad import get_speech_timestamps_from_probs
-
-            # 与 get_speech_timestamps_sequence 共用后处理。低覆盖率时只重算阈值，
-            # 不再为同一条长录音做第二次推理。最后一帧可能有零填充。
             probs = engine.model.audio_forward(wav, sampling_rate=WAV_SAMPLE_RATE)
-            timestamps = partial(
-                get_speech_timestamps_from_probs,
-                probs,
-                audio_length_samples=len(wav),
-                sampling_rate=WAV_SAMPLE_RATE,
-            )
+            return _ranges_from_probs(probs, len(wav))
         except Exception as exc:
             logger.warning("Silero ONNX Sequence 推理失败，回退到 TorchScript: %s", exc)
             engine = get_vad_model(force_jit=True)
-    if not engine.sequence:
-        timestamps = partial(get_speech_timestamps, wav, engine.model, sampling_rate=WAV_SAMPLE_RATE)
-
-    primary = timestamps(**_PRIMARY_VAD_PARAMS)
-    ranges = _normalize_speech_ranges(primary, len(wav))
-    if _speech_coverage(ranges, len(wav)) >= 0.15:
-        return ranges
-    return _normalize_speech_ranges(primary + timestamps(**_LOOSE_VAD_PARAMS), len(wav))
+    timestamps = partial(get_speech_timestamps, wav, engine.model, sampling_rate=WAV_SAMPLE_RATE)
+    return _ranges_with_thresholds(timestamps, len(wav))
 
 
 def process_vad(
@@ -279,3 +286,116 @@ def process_vad(
 
     points = _split_points_from_speech(len(wav), speech_ranges, segment_samples, max_samples, wav)
     return _segments_from_split_points(wav, points)
+
+
+_FRAME = 512  # 16 kHz Silero 的帧长
+_CONTEXT = 2 * WAV_SAMPLE_RATE
+
+
+class _WindowVad:
+    """仅当前任务持有 RNN 状态。窗口左端按帧移动，重叠部分只复用概率。"""
+
+    def __init__(self):
+        self.engine = None
+        self.disabled = False
+        self.probs = np.empty(0, dtype=np.float32)
+        self.hidden = self.cell = np.zeros((1, 1, 128), dtype=np.float32)
+
+    def discard(self, samples: int) -> None:
+        self.probs = self.probs[samples // _FRAME:]
+
+    def _sequence(self, wav: np.ndarray) -> list[tuple[int, int]]:
+        from silero_vad.sequence_vad import RATE_CONFIG, frame_blocks
+
+        # audio_forward 会为每次调用重置状态。沿用 Silero 的分帧器和同一个
+        # ONNX session，在上次处理到的位置接续，只有文件末帧允许补零。
+        model = self.engine.model
+        frame, context = RATE_CONFIG[WAV_SAMPLE_RATE]
+        offset = len(self.probs) * frame
+        parts = [self.probs]
+        for block in frame_blocks(wav[offset:], frame, context, model.max_frames):
+            if offset:
+                block[0, :context] = wav[offset - context:offset]
+            values, self.hidden, self.cell = model.session.run(
+                ["speech_probs", "hn", "cn"],
+                {"input": block, "h": self.hidden, "c": self.cell},
+            )
+            parts.append(values.reshape(-1))
+            offset += len(block) * frame
+        self.probs = np.concatenate(parts)
+        frames = (len(wav) + frame - 1) // frame
+        return _ranges_from_probs(self.probs[:frames], len(wav))
+
+    def detect(self, wav: np.ndarray) -> list[tuple[int, int]]:
+        if self.disabled:
+            return []
+        try:
+            if self.engine is None:
+                self.engine = get_vad_model()
+            if self.engine.sequence:
+                try:
+                    return self._sequence(wav)
+                except Exception as exc:
+                    logger.warning("Silero Sequence 流式推理失败，回退到 TorchScript: %s", exc)
+                    self.engine = get_vad_model(force_jit=True)
+            return _detect_speech_ranges(wav, self.engine)
+        except Exception as exc:
+            logger.warning("Silero VAD 不可用，回退到低能量切片: %s", exc)
+            self.disabled = True
+            return []
+
+
+def iter_vad_segments(
+    blocks: Iterable[np.ndarray],
+    segment_duration: int,
+    max_segment_duration: int,
+) -> Iterator[tuple[int, int, np.ndarray]]:
+    """滚动保留切点两侧上下文，输出互不重叠的独立音频和绝对采样位置。"""
+    maximum = _seconds_to_samples(max_segment_duration)
+    target = min(_seconds_to_samples(segment_duration), maximum)
+    detector = _WindowVad()
+    source = iter(blocks)
+    base = start = 0
+    buffered = 0
+    chunks = []
+    eof = False
+    lookahead = _CONTEXT
+    wide_gap = 2 * _milliseconds_to_samples(_ENERGY_SEARCH_RADIUS_MS)
+    while True:
+        # 即使选到最晚的停顿，也要给下一段留足尾音。中间窗口只提交完整帧。
+        needed = start + maximum + lookahead
+        needed += (-needed) % _FRAME
+        while buffered < needed and not eof:
+            block = next(source, None)
+            if block is None:
+                eof = True
+            elif len(block):
+                chunks.append(block)
+                buffered += len(block)
+        if not buffered:
+            return
+        data = np.concatenate(chunks)
+        wav = data[:needed]
+        if len(wav) - start <= target:
+            yield base + start, base + len(wav), wav[start:].copy()
+            return
+
+        speech = detector.detect(wav)
+        # 停顿跨过上限且右端仍未确认时，再看一小段，避免把普通停顿误当作片尾。
+        if speech and lookahead < wide_gap and (not eof or buffered > len(wav)):
+            last_end = speech[-1][1]
+            if last_end < start + maximum and len(wav) - last_end < wide_gap:
+                lookahead = wide_gap
+                continue
+        lookahead = _CONTEXT
+        silences = _silence_ranges_from_speech(speech, len(wav)) if speech else []
+        split = _next_split(wav, len(wav), start, target, maximum, silences)
+        yield base + start, base + split, wav[start:split].copy()
+
+        # 真实切点不必落在 VAD 帧边界上。只丢弃完整帧，保留切点前约两秒。
+        drop = max(0, split - _CONTEXT) // _FRAME * _FRAME
+        detector.discard(drop)
+        base += drop
+        start = split - drop
+        chunks = [data[drop:]]
+        buffered -= drop

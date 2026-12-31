@@ -25,8 +25,8 @@
 
 | 领域 | 当前实现 | 主要文件 |
 |------|----------|----------|
-| 音频读取 | 视频/远程输入优先 ffmpeg pipe 输出 16kHz mono s16le；普通音频先试 librosa，失败再回退 ffmpeg | `audio.py` |
-| VAD 切片 | Silero VAD，primary + loose 双阈值；优先静音边界，必要时用低能量点或均匀切分兜底 | `vad.py` |
+| 音频读取 | 任务统一使用 ffmpeg 输出 16kHz mono s16le，分块读取。缺少 ffmpeg 时本地普通音频回退到 librosa | `audio.py` |
+| VAD 切片 | CPU Silero ONNX Sequence，跨窗口保留 RNN 状态，按窗口做 primary + loose 双阈值后处理，优先静音边界，低能量点兜底 | `vad.py` |
 | 预处理缓存 | 缓存 audio.npy、segments.json、metadata.json；缓存键包含输入 stat、采样率和 VAD 参数版本 | `cache.py` |
 | ASR 推理 | `qwen_asr.Qwen3ASRModel`，支持 transformers/vLLM；模型对象进程内缓存；OOM 时 batch 自动降为单段重试 | `transcribe.py` |
 | SRT/TXT 输出 | 清理 ASR 重复文本；SRT 优先 ForcedAligner 时间戳，回退 VAD 时间 | `output.py` |
@@ -41,6 +41,7 @@
 .
 ├── main.py                 # CLI 入口；也暴露 run_asr_job() 给 Web ASR runner 复用
 ├── config.py               # Config + WebSettings；不要把服务运行参数混进 Config
+├── pipeline.py             # 解码与 VAD 工作线程、有界队列、取消和组批
 ├── audio.py                # 16kHz mono float32 音频读取
 ├── vad.py                  # Silero VAD + 切点逻辑
 ├── cache.py                # 音频/VAD 预处理缓存
@@ -67,16 +68,14 @@
 
 ## 关键数据流
 
-CLI ASR：
+CLI 与 Web ASR 共用 `main.run_asr_job()`，CLI 并行加载模型，Web 取得第一批切片后再请求模型。
 
 ```text
-input media
-  -> audio.load_audio()
-  -> cache.load/save_preprocess_cache()
-  -> vad.process_vad()
-  -> transcribe.init_model()
-  -> transcribe.transcribe_segments()
-  -> output.save_txt()/save_srt()
+audio.iter_audio_blocks() -> PCM queue -> vad.iter_vad_segments() -> cache.preprocess_cache_writer()
+                                                     |
+cache.load_preprocess_cache() --------------------> segment queue
+                                                     |
+pipeline.SegmentStream.batches() -> transcribe.transcribe_segments() -> output.save_txt()/save_srt()
 ```
 
 Web 任务：

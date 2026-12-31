@@ -2,7 +2,9 @@ import hashlib
 import json
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlparse
 
 import numpy as np
@@ -12,7 +14,7 @@ from config import Config
 
 
 CACHE_VERSION = 2
-VAD_CACHE_VERSION = "silero-vad:sequence:gap400_200_pad0:v3"
+VAD_CACHE_VERSION = "silero-vad:stream:gap400_200_pad0:v4"
 
 
 def _is_remote_source(input_file: str) -> bool:
@@ -107,10 +109,67 @@ def load_preprocess_cache(config: Config) -> list[tuple[int, int, np.ndarray]] |
 
         with open(segments_path, "r", encoding="utf-8") as file:
             ranges = json.load(file)
-        wav = np.load(audio_path)
-        return [(int(start), int(end), wav[int(start):int(end)]) for start, end in ranges]
-    except (OSError, ValueError, json.JSONDecodeError):
+        # 仅读取头部和切片索引，音频数据在当前批次访问时才按需调页。
+        wav = np.load(audio_path, mmap_mode="r", allow_pickle=False)
+        if wav.ndim != 1 or wav.dtype != np.float32 or not len(wav):
+            return None
+        segments = []
+        cursor = 0
+        for start, end in ranges:
+            if start != cursor or not start < end <= len(wav):
+                return None
+            segments.append((start, end, wav[start:end]))
+            cursor = end
+        return segments if cursor == len(wav) else None
+    except (OSError, ValueError, TypeError, EOFError, IndexError):
         return None
+
+
+def _write_header(file, length: int) -> int:
+    # NumPy 为第一维预留了增长空间，完成后回填真实长度，无需再复制整条音轨。
+    file.seek(0)
+    np.lib.format.write_array_header_2_0(
+        file, {"descr": "<f4", "fortran_order": False, "shape": (length,)}
+    )
+    return file.tell()
+
+
+@contextmanager
+def preprocess_cache_writer(config: Config):
+    """边切边写。只有正常读到文件末尾才发布缓存，取消或异常时清理临时文件。"""
+    metadata = _cache_metadata(config)
+    cache_dir = get_cache_dir(config)
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    ranges = []
+    with TemporaryDirectory(dir=cache_dir.parent, prefix=".asr-") as tmp:
+        staging = Path(tmp)
+        with (staging / "audio.npy").open("wb") as audio:
+            header_size = _write_header(audio, 0)
+
+            def append(start: int, end: int, samples: np.ndarray) -> None:
+                if start != (ranges[-1][1] if ranges else 0) or end - start != len(samples):
+                    raise ValueError("预处理缓存的音频切片不连续")
+                audio.write(np.ascontiguousarray(samples, dtype="<f4"))
+                ranges.append((int(start), int(end)))
+
+            yield append
+            if not ranges:
+                return
+            if _write_header(audio, ranges[-1][1]) != header_size:
+                raise RuntimeError("无法回填音频缓存长度")
+
+        if _cache_metadata(config) != metadata:
+            raise RuntimeError("音频输入在处理过程中发生变化，已跳过缓存写入")
+        with (staging / "segments.json").open("w", encoding="utf-8") as file:
+            json.dump(ranges, file)
+        with (staging / "metadata.json").open("w", encoding="utf-8") as file:
+            json.dump(metadata, file, ensure_ascii=False, indent=2, sort_keys=True)
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        # metadata 是完成标记，替换到一半的缓存不会被当成完整结果。
+        (cache_dir / "metadata.json").unlink(missing_ok=True)
+        for name in ("audio.npy", "segments.json", "metadata.json"):
+            os.replace(staging / name, cache_dir / name)
 
 
 def save_preprocess_cache(
@@ -118,25 +177,7 @@ def save_preprocess_cache(
     wav: np.ndarray,
     segments: list[tuple[int, int, np.ndarray]],
 ) -> Path:
-    cache_dir = get_cache_dir(config)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    audio_path = cache_dir / "audio.npy"
-    segments_path = cache_dir / "segments.json"
-    metadata_path = cache_dir / "metadata.json"
-
-    audio_tmp = cache_dir / "audio.npy.tmp"
-    segments_tmp = cache_dir / "segments.json.tmp"
-    metadata_tmp = cache_dir / "metadata.json.tmp"
-
-    with open(audio_tmp, "wb") as file:
-        np.save(file, np.asarray(wav, dtype=np.float32))
-    with open(segments_tmp, "w", encoding="utf-8") as file:
-        json.dump([(int(start), int(end)) for start, end, _ in segments], file)
-    with open(metadata_tmp, "w", encoding="utf-8") as file:
-        json.dump(_cache_metadata(config), file, ensure_ascii=False, indent=2, sort_keys=True)
-
-    os.replace(audio_tmp, audio_path)
-    os.replace(segments_tmp, segments_path)
-    os.replace(metadata_tmp, metadata_path)
-    return cache_dir
+    with preprocess_cache_writer(config) as append:
+        for start, end, _ in segments:
+            append(start, end, wav[start:end])
+    return get_cache_dir(config)

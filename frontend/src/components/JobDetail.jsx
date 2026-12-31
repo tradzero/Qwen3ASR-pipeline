@@ -113,7 +113,11 @@ export function JobDetail({ job, onCancel, onTranslateArtifact, onResumeTranslat
         </div>
         <div className="progress-meta">
           <span>{formatPercent(progress.percent)}</span>
-          <span>{progress.done ?? 0}/{progress.total ?? 0}</span>
+          {job.type === "asr" && !progress.total ? (
+            <span>已完成 {progress.done ?? 0} 段</span>
+          ) : (
+            <span>{progress.done ?? 0}/{progress.total ?? 0}</span>
+          )}
           <span>elapsed {formatSeconds(progress.elapsed_seconds)}</span>
           <span>eta {formatSeconds(progress.eta_seconds)}</span>
         </div>

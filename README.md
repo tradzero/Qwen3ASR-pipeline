@@ -4,7 +4,7 @@
 
 ## 功能
 
-- 支持任意视频/音频格式（通过 ffmpeg）
+- CLI 和 Web 均支持边读取、边切片、边推理。长视频无需等整条音轨处理完就能开始识别
 - Silero VAD 使用 ONNX Sequence 在 CPU 上处理长录音，优先沿自然停顿切片
 - Windows 原生环境默认使用 transformers 后端；WSL/Linux/Docker 可切换 vLLM 后端最大化吞吐
 - 音频提取和 VAD 切片支持本地缓存，重复转录同一视频时可跳过 NAS 读取和 VAD
@@ -68,7 +68,7 @@ Web 运行配置使用单独的 `WebSettings`，不会改变 CLI 的 ASR `Config
 | `WEB_UPLOAD_DIR` | `./uploads` | 可选浏览器上传接口的保存目录；主界面默认使用本机/UNC 路径 |
 | `WEB_JOB_DIR` | `./jobs` | 任务历史和运行态目录 |
 | `WEB_ARTIFACT_DIR` | `./output/web` | Web 任务通用产物目录 |
-| `WEB_ASR_CACHE_DIR` | `./cache` | Web ASR 预处理缓存目录；成功任务会清理当前输入缓存，失败/取消保留以便重试 |
+| `WEB_ASR_CACHE_DIR` | `./cache` | Web ASR 预处理缓存目录。成功后清理，失败或取消时只保留已完成的缓存 |
 | `LADA_CLI_PATH` | `D:\lada\lada-cli.exe` | LADA CLI 可执行文件路径 |
 | `LADA_OUTPUT_DIR` | `./output/lada` | LADA 无法写入输入文件同目录时使用的备用输出根目录 |
 | `LADA_ENCODING_PRESET` | 空 | LADA `--encoding-preset`；为空时使用 CLI 默认值 |
@@ -278,13 +278,21 @@ class Config:
     ...
 ```
 
+### 长音频流水线
+
+CLI 和 Web 默认启用流水线，原有命令和参数仍可用。ffmpeg 将本地音视频、NAS 文件或 URL 解码为 16 kHz 单声道 PCM。读取线程最多排队两个约 4 秒的音频块，CPU 线程用 Silero 处理滚动窗口，切好的片段最多再排队一个推理批次。推理跟不上时，前两步会等待，避免把整条音轨留在内存里。仅在系统缺少 ffmpeg 时，本地普通音频回退到 librosa 整文件读取。
+
+- 按默认设置，第一处切点通常需要先看到约 77 秒音频内容。这是读取的音频长度，实际等待时间取决于读取、解码、VAD 和模型加载速度。若候选停顿横跨窗口末尾，最多向切片上限之后再看 10 秒。短音频读到末尾就处理。
+- CLI 同时加载模型，Web 拿到首段后再请求模型。首批使用已就绪的片段，后续批次最多等 100 毫秒合并片段，数量不超过 `--batch-size`。模型按原顺序识别并对齐，各段时间以原始采样位置为基准。
+- Web 在总段数未知时显示已完成段数，用容器时长估算百分比和剩余时间。无法取得时长时暂不估算。处理完成后统一写出 TXT 和 SRT。取消会中断 ffmpeg 并停止送入新批次，正在运行的模型调用需等它返回。
+
 ### 长音频切片
 
 CLI 和 Web 共用同一套切片逻辑。默认目标长度为 45 秒，单段最长 75 秒。切片保留所有音频，前后无重叠，字幕时间仍以原始音轨为准。识别切片长度和单条 SRT 的显示时长分别设置。
 
-- Silero VAD 6.3 及以上版本优先使用 CPU ONNX Sequence。主阈值检测出的语音不足全长的 15% 时，复用同一批概率再按宽松阈值检测。Sequence 加载或推理失败时，后端记录警告并尝试 TorchScript。
+- Silero VAD 6.3 及以上版本优先使用 CPU ONNX Sequence。每个任务单独维护模型状态和帧上下文。主阈值检测出的语音不足当前窗口的 15% 时，复用同一批概率再按宽松阈值检测。Sequence 加载或推理失败时，后端记录警告并尝试 TorchScript。
 - 优先选择靠近目标的至少 400 毫秒的停顿，其次考虑至少 200 毫秒的短停顿。常规停顿取中点，首尾和长静音只在候选区间内按能量细调。没有可用停顿时，在目标附近寻找低能量点。
-- 更新已有环境时运行 `python -m pip install -r requirements.txt`，再重启后端。CLI 和 Web 任务日志的“切片完成”会显示未命中缓存时的切片耗时。首次运行可能包含模型加载时间。
+- 更新已有环境时运行 `python -m pip install -r requirements.txt`，再重启后端。日志中的“首批就绪”包含模型加载等待。“切片完成”包含队列满时等待推理的时间，两个阶段的耗时有重叠。
 
 ### 预处理缓存
 
@@ -294,7 +302,9 @@ CLI 和 Web 共用同一套切片逻辑。默认目标长度为 45 秒，单段�
 - `segments.json`：VAD 切片边界
 - `metadata.json`：输入路径、文件大小、修改时间、采样率和 VAD 参数
 
-缓存命中条件包含输入文件大小、修改时间、切片策略版本和 `--segment-duration`、`--max-segment`。本次更新会重新生成切片，保留旧版本的缓存目录。命中缓存时直接跳过音频提取和 VAD。
+每段音频切好后即写入临时文件，完整解码并切片成功后才发布缓存。失败或取消会丢弃未完成的缓存。强制刷新时，旧缓存会保留到新文件准备好为止。
+
+缓存命中条件包含输入文件大小、修改时间、切片策略版本和 `--segment-duration`、`--max-segment`。本次更新会重新生成切片，保留旧版本的缓存目录。命中缓存时跳过音频提取和 VAD，按切片从内存映射文件读取音频。
 
 ```powershell
 # 强制重建当前输入的缓存
@@ -361,10 +371,13 @@ python main.py -i video.mp4 \
 ## 工作原理
 
 ```
-Thread 1 (CPU): 预处理缓存命中；否则 ffmpeg 提取音频 → Silero-VAD 切片 → 写入缓存
-Thread 2 (GPU): transformers/vLLM 引擎初始化 & 模型加载
-                ↓ 两者完成后 ↓
-         批量推理所有切片 + ForcedAligner 时间戳 → 输出 TXT / SRT
+ffmpeg 解码 → PCM 队列 → CPU Silero VAD → 增量写预处理缓存
+                               ↓
+已完成的缓存 ──────────────→ 切片队列
+                               ↓
+                 Qwen3-ASR 批量推理 + ForcedAligner
+                               ↓
+                         输出 TXT / SRT
 ```
 
 ## License

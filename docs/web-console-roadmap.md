@@ -230,11 +230,11 @@ uvicorn web_app.main:app --host 127.0.0.1 --port 7860
 - 从 `main.py` 抽出可复用的 ASR runner，例如 `run_asr_job(config, reporter, cancel_token)`。
 - `transcribe.py` 的 `transcribe_segments` 增加可选 `progress_callback` 和 `cancel_token`。
 - CPU 阶段上报：缓存检查、缓存命中/未命中、音频加载、VAD、缓存保存。
-- Web ASR 成功后清理当前输入的预处理缓存；失败或取消时保留缓存以便重试。
-- GPU 阶段上报：模型加载开始、模型加载完成、等待另一侧流水线。
+- Web ASR 成功后清理当前输入的预处理缓存。失败或取消时只保留已经完整写入的缓存。
+- GPU 阶段上报模型加载开始、模型加载完成和首批就绪。
 - 推理阶段上报：batch 开始、batch 完成、OOM 降级、单段重试、CUDA 峰值。
 - 输出阶段上报 TXT/SRT 产物路径。
-- Web runner 为了避免坏输入或早期取消仍触发模型加载，先完成音频/VAD 预处理，再加载模型；CLI 保留 CPU/GPU 并行加载策略。
+- Web runner 收到首批有效切片后请求模型，CLI 并行加载模型。两者均在后续解码和 VAD 期间分批推理。总段数未知时只显示已完成段数，百分比由已转录时长估算。
 
 ### 主要文件
 

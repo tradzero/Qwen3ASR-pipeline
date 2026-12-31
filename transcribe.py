@@ -1,17 +1,21 @@
-from pathlib import Path
+from __future__ import annotations
+
 import gc
 import os
 import platform
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import torch
-from qwen_asr import Qwen3ASRModel
+
+if TYPE_CHECKING:
+    from qwen_asr import Qwen3ASRModel
 
 from audio import WAV_SAMPLE_RATE
 from config import DEFAULT_ASR_MODEL, Config
@@ -88,6 +92,8 @@ def resolve_model_source(model: str | None) -> str | None:
 
 def init_model(config: Config, use_cache: bool = True) -> Qwen3ASRModel:
     """初始化 ASR 模型。"""
+    from qwen_asr import Qwen3ASRModel
+
     asr_model = config.model
     forced_aligner_model = config.forced_aligner_model
     selected_backend = select_backend(config.backend)
@@ -184,6 +190,50 @@ def clear_model_cache() -> None:
         torch.cuda.empty_cache()
 
 
+class TranscriptionProgress:
+    """多批共享一个计时器。切片总数未知时按已转录的音频时长估算进度。"""
+
+    def __init__(self, callback: ProgressCallback | None):
+        self.callback = callback
+        self.started = time.monotonic()
+        self.done = 0
+        self.total = 0
+        self.duration = 0.0
+        self.samples = 0
+        self.percent = 0.0
+
+    def report(self, done: int, batch_size: int, message: str = "") -> None:
+        elapsed = time.monotonic() - self.started
+        total = self.total
+        if self.duration:
+            fraction = self.samples / WAV_SAMPLE_RATE / self.duration
+        else:
+            fraction = done / total if total else 0
+        if total and done == total:
+            self.percent = 100.0
+        else:
+            self.percent = max(self.percent, min(99.0, fraction * 100))
+        eta = elapsed * (1 / fraction - 1) if 0 < fraction < 1 and self.percent < 100 else None
+        if not message:
+            count = f"{done}/{total}" if total else str(done)
+            remaining = f"{eta:.1f}s" if eta is not None else "--"
+            message = (
+                f"[ASR] 已完成 {count} 段，下一批 {batch_size} 段，"
+                f"耗时 {elapsed:.1f}s，预计剩余 {remaining}"
+            )
+        print(message)
+        if self.callback:
+            self.callback({
+                "event": "progress",
+                "stage": "transcribing",
+                "message": message,
+                "progress": {
+                    "done": done, "total": total, "percent": self.percent,
+                    "elapsed_seconds": elapsed, "eta_seconds": eta, "batch_size": batch_size,
+                },
+            })
+
+
 def transcribe_segments(
     model: Qwen3ASRModel,
     segments: list[tuple[int, int, np.ndarray]],
@@ -193,6 +243,7 @@ def transcribe_segments(
     cuda_cache_policy: str = "batch",
     progress_callback: ProgressCallback | None = None,
     cancel_token: object | None = None,
+    progress: TranscriptionProgress | None = None,
 ) -> tuple[list[str], list[list[Any] | None]]:
     """批量转录所有切片，返回有序文本和模型时间戳。"""
     normalized_cache_policy = cuda_cache_policy.lower()
@@ -201,8 +252,11 @@ def transcribe_segments(
 
     audio_inputs = [(seg, WAV_SAMPLE_RATE) for _, _, seg in segments]
     total = len(audio_inputs)
-    t_start = time.time()
-    print(f"[ASR] CUDA cache policy={normalized_cache_policy}")
+    if progress is None:
+        progress = TranscriptionProgress(progress_callback)
+        progress.total = total
+    if not progress.done:
+        print(f"[ASR] CUDA cache policy={normalized_cache_policy}")
 
     def collect_outputs(results) -> tuple[list[str], list[list[Any] | None]]:
         texts = [getattr(r, "text", "") for r in results]
@@ -214,52 +268,6 @@ def transcribe_segments(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def format_duration(seconds: float | None) -> str:
-        if seconds is None:
-            return "--:--"
-        seconds = max(0, int(seconds))
-        minutes, sec = divmod(seconds, 60)
-        hours, minutes = divmod(minutes, 60)
-        if hours:
-            return f"{hours:d}:{minutes:02d}:{sec:02d}"
-        return f"{minutes:02d}:{sec:02d}"
-
-    def progress_text(done: int, total_count: int, current_batch_size: int) -> str:
-        percent = done / total_count * 100 if total_count else 100.0
-        elapsed = time.time() - t_start
-        eta = None
-        if done > 0 and done < total_count:
-            eta = elapsed / done * (total_count - done)
-        return (
-            f"[ASR] 推理中 [{done}/{total_count}, {percent:.1f}%] "
-            f"batch={current_batch_size}, elapsed={format_duration(elapsed)}, "
-            f"eta={format_duration(eta)} ..."
-        )
-
-    def emit_progress(done: int, total_count: int, current_batch_size: int, message: str) -> None:
-        if progress_callback is None:
-            return
-        percent = done / total_count * 100 if total_count else 100.0
-        elapsed = time.time() - t_start
-        eta = None
-        if done > 0 and done < total_count:
-            eta = elapsed / done * (total_count - done)
-        progress_callback(
-            {
-                "event": "progress",
-                "stage": "transcribing",
-                "message": message,
-                "progress": {
-                    "done": done,
-                    "total": total_count,
-                    "percent": percent,
-                    "elapsed_seconds": elapsed,
-                    "eta_seconds": eta,
-                    "batch_size": current_batch_size,
-                },
-            }
-        )
-
     def cuda_peak_text() -> str:
         if not torch.cuda.is_available():
             return ""
@@ -267,28 +275,33 @@ def transcribe_segments(
         reserved_gb = torch.cuda.memory_reserved() / 1024**3
         return f", CUDA peak={peak_gb:.1f}GiB, reserved={reserved_gb:.1f}GiB"
 
-    def run_transcribe(batch_audio, progress: str, started_done: int, completed_done: int, total_count: int):
+    def infer(batch_audio):
+        results = model.transcribe(
+            audio=batch_audio, language=language, return_time_stamps=return_time_stamps,
+        )
+        if len(results) != len(batch_audio):
+            raise RuntimeError(f"ASR 结果数量异常，提交 {len(batch_audio)} 段，返回 {len(results)} 段")
+        return results
+
+    def run_transcribe(batch_audio):
+        started_done = progress.done
         _raise_if_canceled(cancel_token)
-        print(progress)
-        emit_progress(started_done, total_count, len(batch_audio), progress)
+        progress.report(started_done, len(batch_audio))
+        _raise_if_canceled(cancel_token)
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         batch_oom = False
         try:
-            results = model.transcribe(
-                audio=batch_audio,
-                language=language,
-                return_time_stamps=return_time_stamps,
-            )
-            message = f"[ASR] batch 完成{cuda_peak_text()}"
-            print(message)
-            emit_progress(completed_done, total_count, len(batch_audio), message)
+            results = infer(batch_audio)
+            _raise_if_canceled(cancel_token)
+            progress.samples += sum(len(wav) for wav, _ in batch_audio)
+            progress.done += len(batch_audio)
+            progress.report(progress.done, len(batch_audio), f"[ASR] batch 完成{cuda_peak_text()}")
             return results
         except torch.cuda.OutOfMemoryError:
             batch_oom = True
             message = f"[ASR] batch OOM{cuda_peak_text()}"
-            print(message)
-            emit_progress(started_done, total_count, len(batch_audio), message)
+            progress.report(started_done, len(batch_audio), message)
             clear_cuda_cache()
             if len(batch_audio) == 1:
                 raise RuntimeError(
@@ -302,35 +315,26 @@ def transcribe_segments(
                 clear_cuda_cache()
                 if torch.cuda.is_available():
                     torch.cuda.reset_peak_memory_stats()
-                retry_results.extend(
-                    model.transcribe(
-                        audio=[single_audio],
-                        language=language,
-                        return_time_stamps=return_time_stamps,
-                    )
-                )
+                retry_results.extend(infer([single_audio]))
+                _raise_if_canceled(cancel_token)
+                progress.samples += len(single_audio[0])
+                progress.done += 1
                 message = f"[ASR] 单段重试完成 [{retry_index}/{len(batch_audio)}]{cuda_peak_text()}"
-                print(message)
-                emit_progress(min(started_done + retry_index, total_count), total_count, 1, message)
+                progress.report(progress.done, 1, message)
             return retry_results
         finally:
             if normalized_cache_policy == "batch" or batch_oom:
                 clear_cuda_cache()
 
-    # 少量切片或未指定 batch_size 时一次性推理
+    if not total:
+        return [], []
     if batch_size <= 0 or total <= batch_size:
-        results = run_transcribe(audio_inputs, progress_text(total, total, len(audio_inputs)), 0, total, total)
-        return collect_outputs(results)
+        return collect_outputs(run_transcribe(audio_inputs))
 
-    # 分批推理并输出进度
     all_texts: list[str] = []
     all_time_stamps: list[list[Any] | None] = []
     for i in range(0, total, batch_size):
-        _raise_if_canceled(cancel_token)
-        batch = audio_inputs[i : i + batch_size]
-        end = min(i + batch_size, total)
-        results = run_transcribe(batch, progress_text(end, total, len(batch)), i, end, total)
-        texts, time_stamps = collect_outputs(results)
+        texts, time_stamps = collect_outputs(run_transcribe(audio_inputs[i:i + batch_size]))
         all_texts.extend(texts)
         all_time_stamps.extend(time_stamps)
     return all_texts, all_time_stamps

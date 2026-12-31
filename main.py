@@ -1,7 +1,6 @@
 import argparse
 import multiprocessing as mp
 import os
-import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -115,15 +114,14 @@ def run_asr_job(
     cancel_token: object | None = None,
     parallel_model_load: bool = True,
 ) -> dict[str, str]:
-    from audio import load_audio
-    from cache import clear_preprocess_cache, get_cache_dir, load_preprocess_cache, save_preprocess_cache
+    from cache import get_cache_dir
     from output import save_srt, save_txt
-    from transcribe import init_model, transcribe_segments
-    from vad import process_vad
+    from pipeline import SegmentStream
+    from transcribe import TranscriptionProgress, init_model, transcribe_segments
 
     input_name = get_input_stem(config.input_file)
     use_model_time_stamps = config.return_time_stamps and bool(config.forced_aligner_model)
-    t_start = time.time()
+    t_start = time.monotonic()
     artifacts: dict[str, str] = {}
 
     def notify(
@@ -149,125 +147,59 @@ def run_asr_job(
         print(message)
         notify("log", stage, message)
 
-    # --- 流水线并行：CPU 端 (音频+VAD) 与 GPU 端 (模型加载) 同时进行 ---
-    segments_result = [None]
-    model_result = [None]
-    pipeline_errors: list[BaseException] = []
-    cpu_done = threading.Event()
-    gpu_done = threading.Event()
-
-    def raise_first_pipeline_error() -> None:
-        if not pipeline_errors:
-            return
-        if isinstance(pipeline_errors[0], AsrJobCanceled):
-            raise pipeline_errors[0]
-        raise RuntimeError(f"流水线执行失败: {pipeline_errors[0]}") from pipeline_errors[0]
-
-    def cpu_pipeline():
-        try:
-            _raise_if_canceled(cancel_token)
-            if config.use_cache and config.refresh_cache:
-                clear_preprocess_cache(config)
-                emit_log("cache_refresh", f"[CPU] 已清理当前输入缓存: {get_cache_dir(config)}")
-
-            if config.use_cache:
-                notify("status", "cache_check", "[CPU] 检查预处理缓存...")
-                cached_segments = load_preprocess_cache(config)
-                if cached_segments is not None:
-                    emit_log("cache_hit", f"[CPU] 命中预处理缓存: {get_cache_dir(config)}")
-                    emit_log("cpu_done", f"[CPU] 切片完成: {len(cached_segments)} 段 (cache)")
-                    segments_result[0] = cached_segments
-                    return
-                emit_log("cache_miss", f"[CPU] 未命中预处理缓存，将生成: {get_cache_dir(config)}")
-
-            _raise_if_canceled(cancel_token)
-            emit_log("audio_loading", f"[CPU] 加载音频: {config.input_file}")
-            wav = load_audio(config.input_file)
-            duration = len(wav) / 16000
-            emit_log("audio_loaded", f"[CPU] 音频时长: {duration:.1f}s")
-            _raise_if_canceled(cancel_token)
-            emit_log("vad_running", f"[CPU] VAD 切片中 (目标 {config.segment_duration}s, 上限 {config.max_segment_duration}s)...")
-            vad_start = time.perf_counter()
-            segs = process_vad(wav, config.segment_duration, config.max_segment_duration)
-            emit_log("cpu_done", f"[CPU] 切片完成: {len(segs)} 段，耗时 {time.perf_counter() - vad_start:.2f}s")
-            if config.use_cache:
-                cache_dir = save_preprocess_cache(config, wav, segs)
-                emit_log("cache_save", f"[CPU] 预处理缓存已保存: {cache_dir}")
-            segments_result[0] = segs
-        except BaseException as exc:
-            pipeline_errors.append(exc)
-        finally:
-            cpu_done.set()
-
-    def gpu_pipeline():
-        try:
-            _raise_if_canceled(cancel_token)
-            emit_log("model_loading", f"[GPU] 请求后端: {config.backend}")
-            if use_model_time_stamps:
-                emit_log("model_loading", f"[GPU] 加载 ASR 模型: {config.model}")
-                emit_log("model_loading", f"[GPU] 加载对齐模型: {config.forced_aligner_model}")
-            else:
-                emit_log("model_loading", f"[GPU] 加载 ASR 模型: {config.model}")
-            model = init_model(config)
-            emit_log("model_ready", "[GPU] 模型加载完成")
-            model_result[0] = model
-        except BaseException as exc:
-            pipeline_errors.append(exc)
-        finally:
-            gpu_done.set()
-
-    if parallel_model_load:
-        t_cpu = threading.Thread(target=cpu_pipeline)
-        t_gpu = threading.Thread(target=gpu_pipeline)
-        t_cpu.start()
-        t_gpu.start()
-
-        # 等待两条流水线完成，打印等待状态
-        while t_cpu.is_alive() or t_gpu.is_alive():
-            both_alive = t_cpu.is_alive() and t_gpu.is_alive()
-            if not both_alive:
-                if t_cpu.is_alive() and gpu_done.is_set():
-                    emit_log("waiting", "[等待] GPU 就绪，等待 CPU 端 (音频加载/VAD) 完成...")
-                elif t_gpu.is_alive() and cpu_done.is_set():
-                    emit_log("waiting", "[等待] CPU 就绪，等待 GPU 端 (模型加载) 完成...")
-                # 等剩余线程结束
-                t_cpu.join()
-                t_gpu.join()
-                break
-            time.sleep(0.5)
-
-        t_cpu.join()
-        t_gpu.join()
-    else:
-        emit_log("cpu_preflight", "[CPU] Web 模式先完成音频/VAD 预处理，再加载模型。")
-        cpu_pipeline()
-        raise_first_pipeline_error()
+    def load_model():
         _raise_if_canceled(cancel_token)
-        gpu_pipeline()
-
-    raise_first_pipeline_error()
+        emit_log("model_loading", f"[GPU] 请求后端: {config.backend}")
+        emit_log("model_loading", f"[GPU] 加载 ASR 模型: {config.model}")
+        if use_model_time_stamps:
+            emit_log("model_loading", f"[GPU] 加载对齐模型: {config.forced_aligner_model}")
+        model = init_model(config)
+        emit_log("model_ready", "[GPU] 模型加载完成")
+        return model
 
     _raise_if_canceled(cancel_token)
+    texts, time_stamps, seg_ranges = [], [], []
+    progress = None
+    with SegmentStream(config, lambda: _is_cancel_requested(cancel_token), emit_log) as stream:
+        # CLI 并行加载模型。Web 先验证能取得首段，后续解码与推理重叠。
+        model = load_model() if parallel_model_load else None
+        for batch in stream.batches():
+            _raise_if_canceled(cancel_token)
+            if model is None:
+                model = load_model()
+            if progress is None:
+                emit_log("transcribing", f"[ASR] 首批就绪，距任务开始 {time.monotonic() - t_start:.2f}s")
+                progress = TranscriptionProgress(progress_callback)
+            progress.total = stream.total
+            progress.duration = stream.duration
+            batch_texts, batch_times = transcribe_segments(
+                model, batch, config.language,
+                batch_size=config.max_inference_batch_size,
+                return_time_stamps=use_model_time_stamps,
+                cuda_cache_policy=config.cuda_cache_policy,
+                progress=progress,
+                cancel_token=cancel_token,
+            )
+            texts.extend(batch_texts)
+            time_stamps.extend(batch_times)
+            seg_ranges.extend((start, end) for start, end, _ in batch)
 
-    segments = segments_result[0]
-    model = model_result[0]
-
-    # --- 批量推理 ---
-    emit_log("transcribing", f"[ASR] 开始推理 ({len(segments)} 段)...")
-    t_infer = time.time()
-    texts, time_stamps = transcribe_segments(
-        model, segments, config.language,
-        batch_size=config.max_inference_batch_size,
-        return_time_stamps=use_model_time_stamps,
-        cuda_cache_policy=config.cuda_cache_policy,
-        progress_callback=progress_callback,
-        cancel_token=cancel_token,
+    _raise_if_canceled(cancel_token)
+    if progress is None or len(texts) != stream.total:
+        raise RuntimeError("音频切片与推理结果数量不一致")
+    if not progress.total:
+        progress.total = stream.total
+        progress.report(progress.done, 0, "[ASR] 全部切片推理完成")
+    emit_log(
+        "cpu_done",
+        f"[CPU] 音频 {stream.duration:.1f}s，切片完成: {stream.total} 段，含等待队列耗时 {stream.elapsed:.2f}s",
     )
-    emit_log("transcribed", f"[ASR] 推理完成, 耗时 {time.time() - t_infer:.1f}s")
-
-    _raise_if_canceled(cancel_token)
+    if config.use_cache and not stream.cache_hit:
+        emit_log("cache_save", f"[CPU] 预处理缓存已保存: {get_cache_dir(config)}")
+    emit_log("transcribed", f"[ASR] 推理完成，含等待切片耗时 {time.monotonic() - progress.started:.1f}s")
 
     # --- 输出 ---
+    _raise_if_canceled(cancel_token)
     os.makedirs(config.output_dir, exist_ok=True)
     txt_path = os.path.join(config.output_dir, f"{input_name}.txt")
     save_txt(texts, txt_path)
@@ -278,7 +210,6 @@ def run_asr_job(
     if config.save_srt:
         _raise_if_canceled(cancel_token)
         srt_path = os.path.join(config.output_dir, f"{input_name}.srt")
-        seg_ranges = [(s, e) for s, e, _ in segments]
         save_srt(
             texts,
             seg_ranges,
@@ -291,7 +222,7 @@ def run_asr_job(
         emit_log("output", f"[输出] 字幕已保存: {srt_path}")
         notify("artifact", "output", f"[输出] 字幕已保存: {srt_path}", artifact={"name": "subtitle", "kind": "srt", "path": srt_path})
 
-    emit_log("finished", f"[完成] 总耗时 {time.time() - t_start:.1f}s")
+    emit_log("finished", f"[完成] 总耗时 {time.monotonic() - t_start:.1f}s")
     return artifacts
 
 
