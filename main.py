@@ -187,8 +187,9 @@ def run_asr_job(
             emit_log("audio_loaded", f"[CPU] 音频时长: {duration:.1f}s")
             _raise_if_canceled(cancel_token)
             emit_log("vad_running", f"[CPU] VAD 切片中 (目标 {config.segment_duration}s, 上限 {config.max_segment_duration}s)...")
+            vad_start = time.perf_counter()
             segs = process_vad(wav, config.segment_duration, config.max_segment_duration)
-            emit_log("cpu_done", f"[CPU] 切片完成: {len(segs)} 段")
+            emit_log("cpu_done", f"[CPU] 切片完成: {len(segs)} 段，耗时 {time.perf_counter() - vad_start:.2f}s")
             if config.use_cache:
                 cache_dir = save_preprocess_cache(config, wav, segs)
                 emit_log("cache_save", f"[CPU] 预处理缓存已保存: {cache_dir}")

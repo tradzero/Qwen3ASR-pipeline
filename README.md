@@ -5,7 +5,7 @@
 ## 功能
 
 - 支持任意视频/音频格式（通过 ffmpeg）
-- Silero-VAD 智能切片，在静音处切分，避免切断语句
+- Silero VAD 使用 ONNX Sequence 在 CPU 上处理长录音，优先沿自然停顿切片
 - Windows 原生环境默认使用 transformers 后端；WSL/Linux/Docker 可切换 vLLM 后端最大化吞吐
 - 音频提取和 VAD 切片支持本地缓存，重复转录同一视频时可跳过 NAS 读取和 VAD
 - 输出纯文本 `.txt` + 默认 SRT 字幕 `.srt`
@@ -278,6 +278,14 @@ class Config:
     ...
 ```
 
+### 长音频切片
+
+CLI 和 Web 共用同一套切片逻辑。默认目标长度为 45 秒，单段最长 75 秒。切片保留所有音频，前后无重叠，字幕时间仍以原始音轨为准。识别切片长度和单条 SRT 的显示时长分别设置。
+
+- Silero VAD 6.3 及以上版本优先使用 CPU ONNX Sequence。主阈值检测出的语音不足全长的 15% 时，复用同一批概率再按宽松阈值检测。Sequence 加载或推理失败时，后端记录警告并尝试 TorchScript。
+- 优先选择靠近目标的至少 400 毫秒的停顿，其次考虑至少 200 毫秒的短停顿。常规停顿取中点，首尾和长静音只在候选区间内按能量细调。没有可用停顿时，在目标附近寻找低能量点。
+- 更新已有环境时运行 `python -m pip install -r requirements.txt`，再重启后端。CLI 和 Web 任务日志的“切片完成”会显示未命中缓存时的切片耗时。首次运行可能包含模型加载时间。
+
 ### 预处理缓存
 
 默认会把 CPU 端预处理结果写入 `./cache/<输入名>-<hash>/`：
@@ -286,7 +294,7 @@ class Config:
 - `segments.json`：VAD 切片边界
 - `metadata.json`：输入路径、文件大小、修改时间、采样率和 VAD 参数
 
-缓存命中条件包含输入文件大小/修改时间和 `--segment-duration`、`--max-segment`。NAS 上的视频重复转录时，命中缓存后会直接跳过 ffmpeg 音频提取和 Silero-VAD。
+缓存命中条件包含输入文件大小、修改时间、切片策略版本和 `--segment-duration`、`--max-segment`。本次更新会重新生成切片，保留旧版本的缓存目录。命中缓存时直接跳过音频提取和 VAD。
 
 ```powershell
 # 强制重建当前输入的缓存

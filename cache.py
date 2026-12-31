@@ -12,7 +12,7 @@ from config import Config
 
 
 CACHE_VERSION = 2
-VAD_CACHE_VERSION = "silero-vad:mid_silence:primary500_loose250_pad300:v2"
+VAD_CACHE_VERSION = "silero-vad:sequence:gap400_200_pad0:v3"
 
 
 def _is_remote_source(input_file: str) -> bool:
